@@ -2615,6 +2615,13 @@ struct MirrorRetirement {
 }
 
 impl MirrorRetirement {
+    /// Nothing under way: no scan in progress and none asked for. An undue, unpressured flip
+    /// then leaves every field as it is (`offer` returns before it changes one), so the order
+    /// side may leave the call out (`Exec::mirror_trim_idle`).
+    fn idle(&self) -> bool {
+        self.next.is_none() && !self.again && !self.urgent
+    }
+
     fn compatible(mirror: &Mirror, base: u64, page: u64, ordered: bool) -> bool {
         ordered && mirror.base == base && mirror.page == page && page != 0
     }
@@ -2757,6 +2764,35 @@ mod retirement_tests {
 
     fn slice(r: &mut MirrorRetirement, m: &Mirror, t: &[AtomicU32], flip: u64, due: bool) -> Option<MirrorOffer> {
         r.offer(m, flip, due, false, 2000, 1800, t, |_| false, || 0)
+    }
+
+    #[test]
+    fn idle_retirement_changes_nothing_at_an_undue_flip() {
+        let m = resident(4, false);
+        let t = stamps(4);
+        let mut r = MirrorRetirement::default();
+        assert!(r.idle());
+        assert!(slice(&mut r, &m, &t, 1, false).is_none());
+        assert!(slice(&mut r, &m, &t, 2, false).is_none());
+        assert!(r.idle() && !r.blocked && !r.flush_due && r.last_flip.is_none() && r.quota.is_none());
+        // A due round, a pressure round's ask and a scan under way each make it busy.
+        r.again = true;
+        assert!(!r.idle());
+        r.again = false;
+        r.urgent = true;
+        assert!(!r.idle());
+        r.urgent = false;
+        r.next = Some(0);
+        assert!(!r.idle());
+    }
+
+    #[test]
+    fn a_due_round_that_finds_nothing_leaves_it_idle_again() {
+        let m = resident(4, false);
+        let t = [0, 200, 1999, 2001].map(AtomicU32::new);
+        let mut r = MirrorRetirement::default();
+        assert!(slice(&mut r, &m, &t, 1, true).is_none());
+        assert!(r.idle());
     }
 
     #[test]
@@ -3595,6 +3631,13 @@ impl Exec {
         rec[e] = dev as u32;
         rec[e + 1] = (dev >> 32) as u32;
         Ok(())
+    }
+
+    /// Whether `mirror_offer` at a flip that is neither due nor under pressure would change
+    /// nothing (no scan under way, none asked for): the order side then does not wait for the
+    /// lister to make the call.
+    pub fn mirror_trim_idle(&self) -> bool {
+        self.retirement.idle()
     }
 
     /// Called once per flip at the existing lister handoff. Only a due round
@@ -4559,6 +4602,13 @@ impl Exec {
     pub fn timeline_info(&self) -> (ash::Device, vk::Semaphore, u64) {
         let (s, v) = self.guest_sem();
         (self.gpu.device.clone(), s, v)
+    }
+
+    /// The semaphore and value `wait_value` and `done` take for the work submitted so far (the
+    /// lanes' join's with the join on): the order side keeps them per flip and waits on them
+    /// itself, without the lister (`Run`'s frames in flight).
+    pub fn timeline_mark(&self) -> (vk::Semaphore, u64) {
+        self.guest_sem()
     }
 
     /// Alone mode's write-backs: guest ranges of the mirror copied, after the work recorded so far,

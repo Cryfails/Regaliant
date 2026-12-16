@@ -6,9 +6,14 @@
 //! needs of the lister's state it reads through `Link::sync`, once the lister has run every item
 //! sent before: the lister's thread is idle then, and nothing is sent while the order side holds
 //! the lister (the borrow of the link).
+//!
+//! What the order side only reads of the lister at a flip (its counters, the semaphore and value
+//! of the work it submitted) it does not wait for: the lister leaves them on the `Board` at its
+//! own flip item (`Run`'s flip op sends it with `Link::go`), and the order side reads the last
+//! copy. A wait that orders real work stays a `sync`.
 
-use super::{Disp, DrawOp, Lister};
-use std::collections::HashMap;
+use super::{Disp, DrawOp, LStats, Lister};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, OnceLock};
@@ -74,6 +79,92 @@ pub(super) static FULL_NS: AtomicU64 = AtomicU64::new(0);
 /// The lister's thread (the profiler's, `DS_PROFILE_EXEC=1`).
 pub static LIST_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// The flips whose semaphore marks the board keeps (the order side asks for the one
+/// `FRAMES_IN_FLIGHT` back).
+const FRAMES_KEPT: usize = 8;
+
+/// What the lister has published at its flip items.
+#[derive(Default)]
+struct Published {
+    /// The executor's flip of the last copy (0: none yet).
+    flip: u64,
+    /// The lister's counters as they stood at that flip's item.
+    stats: Arc<LStats>,
+    /// The executor's own counters (`Exec::stats`) at the same point.
+    ex: ::native::exec::Stats,
+    /// Per flip, the timeline semaphore and the value its work was submitted up to (after the
+    /// flush at its item), oldest first.
+    frames: VecDeque<(u64, ash::vk::Semaphore, u64)>,
+    /// The device the semaphore is waited on, kept once (it does not change).
+    device: Option<ash::Device>,
+}
+
+/// The lister's publications for the order side (see the module's head): written by the lister's
+/// items, read by the order side without waiting for the lister.
+#[derive(Default)]
+pub(super) struct Board {
+    m: parking_lot::Mutex<Published>,
+}
+
+impl Board {
+    /// At the lister's flip item: its counters as they stand (copied before the lock is taken).
+    pub(super) fn publish(&self, flip: u64, stats: &LStats, ex: &::native::exec::Stats) {
+        let snap = Arc::new(stats.clone());
+        let mut g = self.m.lock();
+        g.flip = flip;
+        g.stats = snap;
+        g.ex = *ex;
+    }
+
+    /// The last copy: its flip, the lister's counters and the executor's.
+    pub(super) fn latest(&self) -> (u64, Arc<LStats>, ::native::exec::Stats) {
+        let g = self.m.lock();
+        (g.flip, g.stats.clone(), g.ex)
+    }
+
+    /// At the lister's flip item, after its flush: the work submitted so far is done once
+    /// `sem` reaches `value`.
+    pub(super) fn note_frame(&self, flip: u64, sem: ash::vk::Semaphore, value: u64) {
+        let mut g = self.m.lock();
+        g.frames.push_back((flip, sem, value));
+        while g.frames.len() > FRAMES_KEPT {
+            g.frames.pop_front();
+        }
+    }
+
+    /// The semaphore and value of the work up to `flip`'s item, when the lister has run it and it
+    /// is still kept.
+    pub(super) fn frame_at(&self, flip: u64) -> Option<(ash::vk::Semaphore, u64)> {
+        self.m.lock().frames.iter().find(|f| f.0 == flip).map(|f| (f.1, f.2))
+    }
+
+    pub(super) fn has_device(&self) -> bool {
+        self.m.lock().device.is_some()
+    }
+
+    pub(super) fn set_device(&self, d: ash::Device) {
+        self.m.lock().device = Some(d);
+    }
+
+    fn device(&self) -> Option<ash::Device> {
+        self.m.lock().device.clone()
+    }
+}
+
+/// Waits (at most 20 s, as `Exec::wait_value`) until the timeline semaphore `sem` has reached `v`.
+fn wait_semaphore(dev: &ash::Device, sem: ash::vk::Semaphore, v: u64) {
+    // SAFETY: the device and its timeline semaphore live as long as the executor; a timeline
+    // semaphore is waited on from any thread (the guest thread does the same).
+    unsafe {
+        if dev.get_semaphore_counter_value(sem).is_ok_and(|d| d >= v) {
+            return;
+        }
+        let sems = [sem];
+        let vals = [v];
+        let _ = dev.wait_semaphores(&ash::vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), 20_000_000_000);
+    }
+}
+
 struct Shared {
     /// Batches the lister has run.
     done: AtomicU64,
@@ -100,6 +191,8 @@ pub(super) struct Link {
     /// With the lister's thread: the order side's waits for it by the line that asked (`sync`),
     /// their count and time, for the executor's report.
     pub sites: HashMap<u32, (u64, u64)>,
+    /// What the lister publishes at its flip items, read without waiting for it.
+    pub board: Arc<Board>,
 }
 
 struct SendPtr(*mut Lister);
@@ -111,7 +204,7 @@ impl Link {
     pub(super) fn new(l: Lister) -> Link {
         let mode = mode();
         let p = Box::into_raw(Box::new(l));
-        let mut k = Link { mode, l: p, tx: None, back: None, shared: None, sent: 0, pushed: 0, batch: Vec::with_capacity(BATCH), want: Ctx::default(), last: Ctx::default(), sites: HashMap::new() };
+        let mut k = Link { mode, l: p, tx: None, back: None, shared: None, sent: 0, pushed: 0, batch: Vec::with_capacity(BATCH), want: Ctx::default(), last: Ctx::default(), sites: HashMap::new(), board: Arc::new(Board::default()) };
         if mode == 1 {
             let (tx, rx) = sync_channel::<Vec<Item>>(IN_FLIGHT);
             let (btx, brx) = sync_channel::<Vec<Item>>(IN_FLIGHT + 2);
@@ -189,6 +282,22 @@ impl Link {
                     run_item(l, it, None);
                 }
             }
+        }
+    }
+
+    /// Waits until the GPU has passed the work submitted up to the lister's flip item of `flip`,
+    /// by its semaphore and value on the board, without the lister: the lister is waited for
+    /// (`sync`) only when it has not run that item yet (it is more than the frames in flight
+    /// behind), as every flip did before.
+    #[track_caller]
+    pub(super) fn wait_frame(&mut self, flip: u64) {
+        let mut mark = self.board.frame_at(flip);
+        if mark.is_none() {
+            let _ = self.sync();
+            mark = self.board.frame_at(flip);
+        }
+        if let (Some((sem, v)), Some(dev)) = (mark, self.board.device()) {
+            wait_semaphore(&dev, sem, v);
         }
     }
 
@@ -346,7 +455,41 @@ fn lister_thread(l: *mut Lister, rx: Receiver<Vec<Item>>, back: SyncSender<Vec<I
 
 #[cfg(test)]
 mod tests {
-    use super::{BATCH, PrefixBudget};
+    use super::{Board, LStats, BATCH, FRAMES_KEPT, PrefixBudget};
+
+    #[test]
+    fn board_gives_the_last_publication_and_not_the_listers_later_changes() {
+        let b = Board::default();
+        let (f, s, x) = b.latest();
+        assert_eq!((f, s.draws, x.gpu_busy_ns), (0, 0, 0));
+        let mut st = LStats::default();
+        st.draws = 7;
+        st.errors_by.insert("a".into(), 2);
+        let mut ex = ::native::exec::Stats::default();
+        ex.gpu_busy_ns = 9;
+        b.publish(3, &st, &ex);
+        st.draws = 11;
+        ex.gpu_busy_ns = 12;
+        let (f, s, x) = b.latest();
+        assert_eq!((f, s.draws, s.errors_by.len(), x.gpu_busy_ns), (3, 7, 1, 9));
+        b.publish(4, &st, &ex);
+        let (f, s, x) = b.latest();
+        assert_eq!((f, s.draws, x.gpu_busy_ns), (4, 11, 12));
+    }
+
+    #[test]
+    fn board_finds_a_flips_frame_and_drops_the_oldest() {
+        let b = Board::default();
+        assert!(b.frame_at(1).is_none());
+        for f in 1..=20u64 {
+            b.note_frame(f, ash::vk::Semaphore::default(), f * 10);
+        }
+        assert_eq!(b.frame_at(20).map(|m| m.1), Some(200));
+        assert_eq!(b.frame_at(20 - FRAMES_KEPT as u64 + 1).map(|m| m.1), Some((20 - FRAMES_KEPT as u64 + 1) * 10));
+        assert!(b.frame_at(20 - FRAMES_KEPT as u64).is_none());
+        assert!(b.frame_at(21).is_none());
+        assert!(!b.has_device());
+    }
 
     #[test]
     fn ready_refill_goes_before_a_delayed_tail_only_after_another_full_batch() {

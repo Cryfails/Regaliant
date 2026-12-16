@@ -1372,6 +1372,28 @@ fn mirror_schedule(flip: u64, last: u64, pace: Option<(u64, u64)>, pressure: boo
     (flip.saturating_sub(last) >= every, pressure, keep)
 }
 
+/// `DS_NATIVE_FLIP_DRAIN=1` (an A/B of the order side's wait): the flip op waits for the lister to
+/// drain right after sending its flip item, as it did at every flip before the lister published
+/// its counters (`Lister::at_flip`).
+fn flip_drain() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_FLIP_DRAIN").ok().as_deref() == Some("1"))
+}
+
+/// Whether a flip's give-back call must be made by the lister (the order side waits for it to
+/// make it): at a due flip, under pressure, with a release sent and not yet run, or with a round
+/// or scan under way. Otherwise `mirror_offer` changes nothing: the retirement is idle and the
+/// flip neither due nor pressured (`MirrorRetirement::offer`), so the call is left out.
+fn trim_call_needed(due: bool, pressure: bool, releases_pending: u64, busy: bool) -> bool {
+    due || pressure || releases_pending != 0 || busy
+}
+
+/// The flip whose work the GPU must have passed before the order side goes on at executor flip
+/// `flips`: the one `FRAMES_IN_FLIGHT` back (none in the first flips).
+fn frame_waited(flips: u64) -> Option<u64> {
+    flips.checked_sub(FRAMES_IN_FLIGHT as u64).filter(|&b| b >= 1)
+}
+
 /// `DS_NATIVE_FLIP_EVENTS=1` (diagnosis): at each of the executor's flips a line of what changed
 /// since the last (`Run::flip_events`): the mirror's pages bound again by how long after their
 /// give-back, pages unbound, the textures' first fills and changes applied, uses of general
@@ -7667,6 +7689,12 @@ static HELD_ACTS: AtomicU64 = AtomicU64::new(0);
 static LX_GPU_NS: AtomicU64 = AtomicU64::new(0);
 static LX_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 static MIRROR_UNBOUND: AtomicU64 = AtomicU64::new(0);
+/// The give-back's rounds, for the order side's choice to leave a flip's call to the lister out
+/// (`trim_call_needed`): the releases sent and not yet run (`Op::MirrorRelease`), and whether the
+/// lister's retirement has a round or a scan under way (`Exec::mirror_trim_idle`, set where the
+/// lister's state last changed: by the call itself and after each release).
+static MIRROR_RELEASES_PENDING: AtomicU64 = AtomicU64::new(0);
+static MIRROR_TRIM_BUSY: AtomicBool = AtomicBool::new(false);
 static LANE_GATH_WAITS: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn take_frame_dump_request() -> bool {
@@ -15747,9 +15775,6 @@ struct Run {
     /// The items sent at the last idle flush (`flush_idle`).
     flushed_at: u64,
     pre_seen: AheadFilter,
-    /// Every frame drawn: the timeline value of each frame's last submission, the oldest first
-    /// (`FRAMES_IN_FLIGHT`).
-    frame_values: VecDeque<u64>,
     /// The watched address's last dwords and the lines logged (`watch`).
     watch_last: Option<[u8; 12]>,
     watch_lines: u64,
@@ -15763,8 +15788,12 @@ struct Run {
     stats: XStats,
     /// The write-backs' census on (`wbc_note`; the lister's `Exec::wbc_on`).
     wbc_on: bool,
-    /// The lister's counters as it left them at its last flip (`LStats`, `Lister::stats`).
-    lsnap: LStats,
+    /// The lister's counters as it left them at the last flip item the order side read (`LStats`,
+    /// `Lister::stats`; published by `Lister::at_flip` on the link's board, read without waiting).
+    lsnap: Arc<LStats>,
+    /// The executor's flip of that copy, and of the last the clears' steady-play count took.
+    lsnap_flip: u64,
+    clear_seen_flip: u64,
     /// `drain_guest`'s cause for its log (`drain_cause`): the site (1 a take's pages, 2 a
     /// snapshot's spans, 3 an upload), the pages asking, of them GPU-written since the last drain,
     /// of those with GPU results not yet in guest memory, DMA-written, the first GPU-written one's
@@ -19215,10 +19244,13 @@ impl Run {
     fn private_flip(&mut self) {
         let clears = clear_hold() > 0 && exact_wb();
         let mut turned = false;
-        if clears {
-            // (The lister's draws as it left them at this flip, `lsnap`: the order side's own count
-            // stayed 0 from the second stage's phase a2 on, and with it steady play never began and
-            // the clears' holds stayed off, runs -121801 to -130717.)
+        if clears && self.lsnap_flip != self.clear_seen_flip {
+            // (The lister's draws as it left them at its last flip item the order side has read,
+            // `lsnap`, taken once per copy: a flip late when the lister had not run the item yet,
+            // as the detector's thresholds (500 draws, 8 flips in a row) allow. The order side's
+            // own count stayed 0 from the second stage's phase a2 on, and with it steady play never
+            // began and the clears' holds stayed off, runs -121801 to -130717.)
+            self.clear_seen_flip = self.lsnap_flip;
             let d = self.lsnap.draws.saturating_sub(self.clear_draws_at);
             self.clear_draws_at = self.lsnap.draws;
             // (Steady play ends at 8 flips in a row of fewer: one light flip, as at the level
@@ -20749,13 +20781,20 @@ impl Run {
                 }
                 offer.account(start.elapsed());
                 if !gs.is_empty() {
-                    self.k.go(move |l| match l.ex.mirror_release_offer(offer, touch_map()) {
-                        Ok(n) => {
-                            MIRROR_UNBOUND.fetch_add(n, Ordering::Relaxed);
+                    // (The release's `admit` may leave a scan to revisit: until the lister has run
+                    // it the order side calls the give-back's round at every flip, as before.)
+                    MIRROR_RELEASES_PENDING.fetch_add(1, Ordering::AcqRel);
+                    self.k.go(move |l| {
+                        match l.ex.mirror_release_offer(offer, touch_map()) {
+                            Ok(n) => {
+                                MIRROR_UNBOUND.fetch_add(n, Ordering::Relaxed);
+                            }
+                            Err(e) => crate::warn!(
+                                "native exec: the mirror's give-back: the work before it not submitted: {e}"
+                            ),
                         }
-                        Err(e) => crate::warn!(
-                            "native exec: the mirror's give-back: the work before it not submitted: {e}"
-                        ),
+                        MIRROR_TRIM_BUSY.store(!l.ex.mirror_trim_idle(), Ordering::Release);
+                        MIRROR_RELEASES_PENDING.fetch_sub(1, Ordering::AcqRel);
                     });
                 }
                 Ok(())
@@ -20801,15 +20840,29 @@ impl Run {
                 }
                 // (Reflex's markers: this frame's submissions end here, the next one's start.)
                 super::framegen::on_flip(self.flips);
-                // (The lister's counters for the reports, as it left them: NATIVE-DESIGN.md 10.)
-                self.lsnap = self.k.sync().stats.clone();
+                // (The lister's counters for the reports, the flip's count of draws and the executor's
+                // flip state: the lister's item publishes and sets them in the order of its items, and
+                // the order side reads the last copy on the link's board without waiting for the lister
+                // to drain, NATIVE-DESIGN.md 10. A copy a flip late is what the order side's reports and
+                // its steady-play detector take; `Lister::at_flip`.)
+                {
+                    let (flips, board) = (self.flips, self.k.board.clone());
+                    self.k.go(move |l| l.at_flip(flips, &board));
+                    if flip_drain() {
+                        let _ = self.k.sync();
+                    }
+                    let (f, s, _) = self.k.board.latest();
+                    self.lsnap = s;
+                    self.lsnap_flip = f;
+                }
                 if flip_events_on() {
                     self.flip_events();
                 }
-                note_flip_counts(self.flips, self.lsnap.draws, self.lsnap.dispatches);
                 // (`DS_NATIVE_FRAME_LISTS`: the frame's list ends with the buffer it flips and the
                 // images there, the warp's black first frame, 2026-12-12.)
                 if let (Some((lo, hi, _)), Some(a)) = (super::images::flip_probe_cfg(), buffer) {
+                    // (This flip's count is the lister's item's: waited for, a diagnosis.)
+                    let _ = self.k.sync();
                     let now = flip_counts(self.flips).map_or(0, |c| c.1);
                     let before = flip_counts(self.flips - 1).map_or(0, |c| c.1);
                     let rise = now.saturating_sub(before);
@@ -20833,21 +20886,13 @@ impl Run {
                     }
                 }
                 EXEC_FLIPS.store(self.flips, Ordering::Relaxed);
-                // (Each flip: the submissions the GPU finished since the last that took over 50 ms
-                // of its own time, logged with what they held: an arrival's flip took 0.8 s on the
-                // GPU and the boot's first movie 0.7-1 s at times, `SubWhat`.)
-                self.k.sync().ex.flip_now = self.flips;
-                for (own, span, w) in self.k.sync().ex.take_heavy() {
-                    if own >= 50_000_000 && HEAVY_SAID.fetch_add(1, Ordering::Relaxed) < 300 {
-                        crate::info!("native exec: a heavy submission by executor flip {}: {:.1} ms of the GPU's own ({:.1} ms from its start to its end), {w}", self.flips, own as f64 / 1e6, span as f64 / 1e6);
-                    }
-                }
                 // (A slow flip: over 300 ms since the executor's last, its time by op kind, blocked
                 // and idle, the first 60: at the level's first frames it ran over a second behind
                 // and the title's reads of GPU results went on without them, 2026-12-04 early.)
                 {
                     static GAP: parking_lot::Mutex<Option<(Instant, [Duration; 16], Duration, Duration, [u64; 4])>> = parking_lot::Mutex::new(None);
-                    let xs = [self.k.sync().ex.stats.gpu_busy_ns, self.k.sync().ex.stats.wait_ns, self.k.sync().ex.stats.submit_thread_ns, self.k.sync().ex.stats.submit_job_wait_ns];
+                    let px = self.k.board.latest().2;
+                    let xs = [px.gpu_busy_ns, px.wait_ns, px.submit_thread_ns, px.submit_job_wait_ns];
                     let mut g = GAP.lock();
                     if let Some((t0, k0, b0, i0, x0)) = g.as_ref() {
                         let d = tf0 - *t0;
@@ -20927,9 +20972,9 @@ impl Run {
                         if look_thread_on() {
                             more += &format!(", the order side waiting {:.1} times a flip for looks under way on the look thread ({:.2} ms a flip)", lwd[0] as f64 / n as f64, lwd[1] as f64 / 1e6 / n as f64);
                         }
-                        crate::info!("native exec: A/B phase ended at flip {}: {} flips, the GPU busy {:.2} ms a flip, the executor busy {:.2} ms a flip, the records' thread busy {:.2} ms a flip{more}", self.flips, n, (self.k.sync().ex.stats.gpu_busy_ns - gpu0) as f64 / 1e6 / n as f64, (self.stats.busy - busy0).as_secs_f64() * 1e3 / n as f64, rec.saturating_sub(rec0) as f64 / 1e6 / n as f64);
+                        crate::info!("native exec: A/B phase ended at flip {}: {} flips, the GPU busy {:.2} ms a flip, the executor busy {:.2} ms a flip, the records' thread busy {:.2} ms a flip{more}", self.flips, n, (self.k.board.latest().2.gpu_busy_ns.saturating_sub(gpu0)) as f64 / 1e6 / n as f64, (self.stats.busy - busy0).as_secs_f64() * 1e3 / n as f64, rec.saturating_sub(rec0) as f64 / 1e6 / n as f64);
                     }
-                    self.ab_phase = (g, self.flips, self.k.sync().ex.stats.gpu_busy_ns, self.stats.busy, rec);
+                    self.ab_phase = (g, self.flips, self.k.board.latest().2.gpu_busy_ns, self.stats.busy, rec);
                 }
                 // (The arms and the private pages timed apart: flip ops of 50-90 ms at loads and
                 // arrivals had their time in neither named part, 2026-12-05.)
@@ -20946,7 +20991,7 @@ impl Run {
                 self.stats.gath_union += self.gath_flip.len();
                 self.gath_flip = Pages::default();
                 if self.flips % 600 == 0 && gpu_loads_check() > 0 {
-                    let mut v: Vec<(u64, [u64; 3])> = self.lsnap.gl_by_prog.drain().filter(|(_, c)| c[1] + c[2] > 0).collect();
+                    let mut v: Vec<(u64, [u64; 3])> = std::mem::take(&mut Arc::make_mut(&mut self.lsnap).gl_by_prog).into_iter().filter(|(_, c)| c[1] + c[2] > 0).collect();
                     v.sort_by(|a, b| (b.1[1] + b.1[2]).cmp(&(a.1[1] + a.1[2])));
                     let s: Vec<String> = v.iter().take(16).map(|(p, c)| format!("{p:016x} {} of {} ({} later)", c[1] + c[2], c[0], c[1])).collect();
                     let x = &mut self.stats;
@@ -21085,13 +21130,18 @@ impl Run {
                 // GPU. Without a bound, its thread ran ahead of its GPU, which shares the GPU with
                 // main's renderer: each picture done later than the one before, the window up to
                 // 15 flips behind main's, and 1 flip in 3 with a picture for want of free slots.)
+                // (The lister's item flushes this flip's work and leaves its semaphore and value on the
+                // board; the order side waits on the flip before last's by itself, as the lister's
+                // `wait_value` did, `link::Link::wait_frame`. Only a lister behind by more than the
+                // frames in flight is waited for, as every flip did.)
                 if continuous() {
-                    let _ = self.k.sync().ex.flush();
-                    self.frame_values.push_back(self.k.sync().ex.submitted());
-                    while self.frame_values.len() > FRAMES_IN_FLIGHT {
-                        let v = self.frame_values.pop_front().unwrap();
+                    {
+                        let (flips, board) = (self.flips, self.k.board.clone());
+                        self.k.go(move |l| l.frame_mark(flips, &board));
+                    }
+                    if let Some(back) = frame_waited(self.flips) {
                         let t = Instant::now();
-                        let _ = self.k.sync().ex.wait_value(v);
+                        self.k.wait_frame(back);
                         self.stats.t_frame_wait += t.elapsed();
                         tp[0] += t.elapsed();
                     }
@@ -21105,33 +21155,30 @@ impl Run {
                 static PCACHE_SAVED: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
                 let due = continuous() && (self.flips >= self.lsnap.last_pipe_flip + 120 || PCACHE_SAVED.lock().is_none_or(|t| t.elapsed() >= Duration::from_secs(30)));
                 let tc = Instant::now();
-                let saved = due && self.k.sync().ex.gpu.save_pipeline_cache_async();
-                tp[7] += tc.elapsed();
-                if saved {
-                    *PCACHE_SAVED.lock() = Some(Instant::now());
-                    crate::info!("native exec: the pipeline cache saved at flip {} (on a thread)", self.flips);
+                if due {
+                    // (Asked on the lister's thread in its order: when nothing is new to save it
+                    // asks again at every flip, and the order side no longer waits for the lister.)
+                    let flips = self.flips;
+                    self.k.go(move |l| {
+                        if l.ex.gpu.save_pipeline_cache_async() {
+                            *PCACHE_SAVED.lock() = Some(Instant::now());
+                            crate::info!("native exec: the pipeline cache saved at flip {flips} (on a thread)");
+                        }
+                    });
                 }
+                tp[7] += tc.elapsed();
                 // (Every frame drawn: the predictions' checks, and its time by kind every 600 flips.)
                 if continuous() {
-                    self.k.sync().poll_probes();
                     // (The textures' last uses in flips. Counted by time too (60 a second), under
                     // memory pressure at the load's ~1-3 flips a second every texture looked unused
-                    // between two frames: ~20 GiB given back and filled again, run -173719.)
-                    { let lx = self.k.sync(); lx.img.views_collect(&mut lx.ex); }
-                    { let lx = self.k.sync(); lx.img.census_flip(lx.ex.images.sparse_unready, lx.ex.stats.sparse_made); }
-                    self.k.sync().img.now = self.flips;
-                    self.k.sync().grave_flush();
-                    // (The title's flip this one is, the numbering the comparison and the traces'
-                    // `_FROM` switches use: the executor's own count runs ~1,500 behind it.)
-                    // (Alone mode, no comparison: the flips carry no tag, the executor's own count.)
+                    // between two frames: ~20 GiB given back and filled again, run -173719. The title's
+                    // flip this one is, the numbering the comparison and the traces' `_FROM` switches
+                    // use: the executor's own count runs ~1,500 behind it. Alone mode, no comparison:
+                    // the flips carry no tag, the executor's own count. All the lister's own state, set
+                    // by its item in its order: `Lister::flip_housekeeping`.)
                     {
-                        let l = self.k.sync();
-                        l.img.title_flip = if tag == 0 && alone() { self.flips } else { tag };
-                        if !l.stats.read_recopy_ranges.is_empty()
-                            && l.img.title_flip.wrapping_sub(l.stats.first_read_flip) >= READ_RECOPY_FLIPS
-                        {
-                            l.stats.read_recopy_ranges = Vec::new();
-                        }
+                        let flips = self.flips;
+                        self.k.go(move |l| l.flip_housekeeping(flips, tag));
                     }
                     if WATCH_FROM_REQ.swap(false, Ordering::Relaxed) {
                         let at = if alone() { self.flips + 1 } else { tag + 1 };
@@ -21332,7 +21379,7 @@ impl Run {
                     // (Under video memory's pressure no image slab made ahead, the spares freed:
                     // 256 MiB a memory type no image used.)
                     if super::tex::on() {
-                        self.k.sync().ex.images.set_ahead(!pressed);
+                        self.k.go(move |l| l.ex.images.set_ahead(!pressed));
                     }
                     // (Texture Detail changed what it gives: every texture given back at once, made
                     // again under the new choice at its next use.)
@@ -21473,79 +21520,63 @@ impl Run {
                             Err(e) => crate::warn!("native exec: the mirror's give-back: {e}"),
                         });
                     }
-                    let lx = self.k.sync();
+                    // (The give-back's round is asked of the lister at a flip that is due, under pressure, or
+                    // while a round or a release is under way. At any other flip the call would change
+                    // nothing (`Exec::mirror_trim_idle`), and the order side does not wait for the
+                    // lister to make it.)
                     if mirror_trim_on() {
                         let vram_short = VRAM_PRESSURE.load(Ordering::Relaxed) && !VRAM_COMMIT_ONLY.load(Ordering::Relaxed);
                         let (due, pressure, keep) = mirror_schedule(
                             self.flips, self.stats.last_mirror_trim, mirror_pace(), vram_short, mirror_rounds(),
                         );
-                        let tm = Instant::now();
-                        let (gd, dg, dd, pu) = (
-                            &self.gpu_dirty,
-                            &self.dirty_gather,
-                            &self.dma_dirty,
-                            &self.pending_union,
-                        );
-                        lx.mirror_trim(due, pressure, keep, &|g, per| {
-                            busy_pages(gd, dg, dd, pu, g, per)
-                        });
-                        if due {
-                            self.stats.last_mirror_trim = self.flips;
-                            // (Under video memory's pressure the emptiest block emptied too, its
-                            // pages moved on the GPU, `DS_NATIVE_MIRROR_COMPACT=0` not: while more
-                            // than two blocks' worth of slots is free. Only one of 64 pages or
-                            // fewer (`Exec::mirror_compact`) and every 120 flips at most, each page
-                            // moved a bind the GPU waits for: rounds of ~760 pages until
-                            // 2026-12-16.)
-                            if mirror_compact_on()
-                                && self.flips >= self.stats.last_mirror_compact + 120
-                                && VRAM_PRESSURE.load(Ordering::Relaxed)
-                                && !VRAM_COMMIT_ONLY.load(Ordering::Relaxed)
-                                && lx.ex.mirror.holes() >= 2 * ::native::gpu::MIRROR_BLOCK
-                            {
-                                self.stats.last_mirror_compact = self.flips;
-                                match lx.ex.mirror_compact(1) {
-                                    Ok((n, _)) if n > 0 => {
-                                        self.stats.mirror_compact_rounds += 1;
+                        if trim_call_needed(due, pressure, MIRROR_RELEASES_PENDING.load(Ordering::Acquire), MIRROR_TRIM_BUSY.load(Ordering::Acquire)) {
+                            let lx = self.k.sync();
+                            let tm = Instant::now();
+                            let (gd, dg, dd, pu) = (
+                                &self.gpu_dirty,
+                                &self.dirty_gather,
+                                &self.dma_dirty,
+                                &self.pending_union,
+                            );
+                            lx.mirror_trim(due, pressure, keep, &|g, per| {
+                                busy_pages(gd, dg, dd, pu, g, per)
+                            });
+                            MIRROR_TRIM_BUSY.store(!lx.ex.mirror_trim_idle(), Ordering::Release);
+                            if due {
+                                self.stats.last_mirror_trim = self.flips;
+                                // (Under video memory's pressure the emptiest block emptied too, its
+                                // pages moved on the GPU, `DS_NATIVE_MIRROR_COMPACT=0` not: while more
+                                // than two blocks' worth of slots is free. Only one of 64 pages or
+                                // fewer (`Exec::mirror_compact`) and every 120 flips at most, each page
+                                // moved a bind the GPU waits for: rounds of ~760 pages until
+                                // 2026-12-16.)
+                                if mirror_compact_on()
+                                    && self.flips >= self.stats.last_mirror_compact + 120
+                                    && VRAM_PRESSURE.load(Ordering::Relaxed)
+                                    && !VRAM_COMMIT_ONLY.load(Ordering::Relaxed)
+                                    && lx.ex.mirror.holes() >= 2 * ::native::gpu::MIRROR_BLOCK
+                                {
+                                    self.stats.last_mirror_compact = self.flips;
+                                    match lx.ex.mirror_compact(1) {
+                                        Ok((n, _)) if n > 0 => {
+                                            self.stats.mirror_compact_rounds += 1;
+                                        }
+                                        Ok(_) => {}
+                                        Err(e) => crate::warn!(
+                                            "native exec: the mirror's compaction: {e}"
+                                        ),
                                     }
-                                    Ok(_) => {}
-                                    Err(e) => crate::warn!(
-                                        "native exec: the mirror's compaction: {e}"
-                                    ),
                                 }
                             }
+                            tp[2] += tm.elapsed();
                         }
-                        tp[2] += tm.elapsed();
                     }
-                    EXEC_IMAGE_BYTES.store(lx.ex.images.bytes, Ordering::Relaxed);
-                    EXEC_SHARED_BYTES.store(self.k.sync().ex.images.shared_bytes, Ordering::Relaxed);
-                    EXEC_MIRROR_HELD.store(self.k.sync().ex.mirror.held_bytes(), Ordering::Relaxed);
-                    EXEC_MARKS_BOUND.store(self.k.sync().ex.mirror.marks.as_ref().map_or(u64::MAX, |m| m.bytes), Ordering::Relaxed);
-                    let (blocks, nimp, imp) = self.k.sync().ex.images.census();
-                    crate::gpu::vk::IMPORTED_TWICE.store(self.k.sync().ex.images.imports_local, Ordering::Relaxed);
-                    EXEC_IMG_CENSUS[0].store(blocks, Ordering::Relaxed);
-                    EXEC_IMG_CENSUS[1].store(nimp as u64, Ordering::Relaxed);
-                    EXEC_IMG_CENSUS[2].store(imp, Ordering::Relaxed);
-                    EXEC_IMG_CENSUS[3].store(self.k.sync().ex.images.dedicated.saturating_sub(self.k.sync().ex.images.own_freed), Ordering::Relaxed);
-                    let sc = self.k.sync().ex.images.slab_counts;
-                    let slab_used = self.k.sync().ex.images.slab_used();
-                    EXEC_SLAB_FREE.store(self.k.sync().ex.images.slab_bytes.saturating_sub(slab_used), Ordering::Relaxed);
-                    EXEC_SYS_SLABS[0].store(self.k.sync().ex.images.sys_slab_bytes, Ordering::Relaxed);
-                    EXEC_SYS_SLABS[1].store(self.k.sync().ex.images.sys_slab_used(), Ordering::Relaxed);
-                    for (i, v) in [slab_used, sc[0], sc[1], sc[2], self.k.sync().ex.stats.levels_clamped, self.k.sync().ex.stats.past_chain, self.k.sync().ex.images.ahead_now(), self.k.sync().ex.images.ahead_freed].into_iter().enumerate() {
-                        EXEC_SLABS[i].store(v, Ordering::Relaxed);
+                    // (The executor's sizes for its reports and the memory guard, set by the lister's
+                    // item: `Lister::publish_sizes`.)
+                    {
+                        let flips = self.flips;
+                        self.k.go(move |l| l.publish_sizes(flips));
                     }
-                    for (i, v) in self.k.sync().ex.images.slab_why.into_iter().enumerate() {
-                        EXEC_SLABS[8 + i].store(v, Ordering::Relaxed);
-                    }
-                    for n in std::mem::take(&mut self.k.sync().ex.images.slab_notes) {
-                        crate::info!("native exec: {n} (flip {})", self.flips);
-                    }
-                    let pa = &self.k.sync().ex.images.pages;
-                    for (i, v) in [pa.bytes, pa.used, pa.waited, pa.own].into_iter().enumerate() {
-                        EXEC_PAGES[i].store(v, Ordering::Relaxed);
-                    }
-                    EXEC_MIRROR_BYTES.store(self.k.sync().ex.mirror.pages * self.k.sync().ex.mirror.page, Ordering::Relaxed);
                     // (Video memory's peak named as it rises, 128 MiB at a time: what holds it then.)
                     if let Some((now, peak)) = ::native::gpu::mem_report_vram() {
                         if peak >= self.stats.vram_peak_said + (128 << 20) {
@@ -21706,33 +21737,25 @@ impl Run {
                 }
                 // (Every frame drawn: new images main's cache did not hold yet, tried again.)
                 if continuous() {
-                    doing("a flip: images not yet filled");
-                    let ti = Instant::now();
-                    { let lx = self.k.sync(); lx.img.fill_pending(&mut lx.ex); }
-                    tp[3] += ti.elapsed();
-                    doing("a flip: the textures' changes");
-                    let ti = Instant::now();
-                    { let lx = self.k.sync(); lx.img.refresh_changed(&mut lx.ex); }
-                    tp[4] += ti.elapsed();
-                    doing("a flip: blocks the GPU compressed");
-                    let ti = Instant::now();
-                    let lx = self.k.sync();
-                    if let Err(e) = lx.img.feed_blocks(&mut lx.ex) {
-                        crate::warn!("native exec: blocks the GPU compressed not fed: {e}");
-                    }
-                    tp[5] += ti.elapsed();
+                    // (The images' fills, changes, blocks fed, samplers and the dump tick are the lister's
+                    // own work: its item runs them in its order, `Lister::flip_images`, and the order
+                    // side goes on. The request for a dump after a flip is set before the item.)
+                    doing("a flip: the images' work to the lister");
                     let at = DUMP_AFTER_AT.load(Ordering::Relaxed);
                     if at != 0 && at != u64::MAX && self.flips >= at {
                         DUMP_AFTER_AT.store(u64::MAX, Ordering::Relaxed);
                         FRAME_DUMP_REQ.store(true, Ordering::Relaxed);
                     }
-                    { let lx = self.k.sync(); lx.img.samplers_follow(&mut lx.ex); bench_capture::settings(); lx.img.frame_dump_tick(&mut lx.ex, self.flips); }
+                    {
+                        let flips = self.flips;
+                        self.k.go(move |l| l.flip_images(flips));
+                    }
                     super::upscale::jitter_follow();
                     let cmps = std::mem::take(&mut *CMP_MIRROR_REQ.lock());
                     for (a, n) in cmps {
-                        self.k.sync().cmp_mirror(a, n, None);
+                        self.k.go(move |l| l.cmp_mirror(a, n, None));
                     }
-                    self.k.sync().cond_log_tick();
+                    self.k.go(|l| l.cond_log_tick());
                     self.channel_watch_tick();
                     doing("a flip: after the images");
                 }
@@ -21759,7 +21782,8 @@ impl Run {
                     if let Some(a) = buffer {
                         doing("a flip: the picture to the window");
                         let tq = Instant::now();
-                        self.k.sync().present_flip(a, tag, self.flips, self.holds);
+                        let (flips, holds) = (self.flips, self.holds);
+                        self.k.go(move |l| l.present_flip(a, tag, flips, holds));
                         tp[6] += tq.elapsed();
                         doing("a flip: after the picture");
                     }
@@ -21775,6 +21799,9 @@ impl Run {
                     let named: Vec<String> = FLIP_PART_NAMES.iter().zip(tp.iter()).filter(|(_, d)| **d >= Duration::from_millis(1)).map(|(n, d)| format!("{n} {:.1}", d.as_secs_f64() * 1e3)).collect();
                     crate::info!("native exec: a long flip at flip {}: {:.1} ms: {} ms; the rest {:.1} ms", self.flips, all.as_secs_f64() * 1e3, named.join(", "), rest.as_secs_f64() * 1e3);
                 }
+                // (The flip's items go to the lister now, not at the next sync: it runs them while the
+                // order side takes the next frame's ops.)
+                self.k.hand();
                 Ok(())
             }
             Op::Views(v, smp) => {
@@ -23087,6 +23114,100 @@ impl Lister {
         let n = own.len().min(k);
         vrec[..n].copy_from_slice(&own[..n]);
         Ok(())
+    }
+
+    /// The lister's flip item (`Run`'s flip op sends it): its counters and the executor's published
+    /// for the order side to read without waiting for the lister (`link::Board`), the flip's count of
+    /// draws and dispatches, and the executor's flip set, the submissions the GPU finished since the
+    /// last that took over 50 ms logged with what they held: an arrival's flip took 0.8 s on the GPU
+    /// and the boot's first movie 0.7-1 s at times, `SubWhat`.
+    fn at_flip(&mut self, flips: u64, board: &link::Board) {
+        board.publish(flips, &self.stats, &self.ex.stats);
+        note_flip_counts(flips, self.stats.draws, self.stats.dispatches);
+        self.ex.flip_now = flips;
+        for (own, span, w) in self.ex.take_heavy() {
+            if own >= 50_000_000 && HEAVY_SAID.fetch_add(1, Ordering::Relaxed) < 300 {
+                crate::info!("native exec: a heavy submission by executor flip {}: {:.1} ms of the GPU's own ({:.1} ms from its start to its end), {w}", flips, own as f64 / 1e6, span as f64 / 1e6);
+            }
+        }
+    }
+
+    /// Every frame drawn, at a flip: the work recorded so far submitted, and the timeline semaphore
+    /// and value it is done at left on the board, where the order side waits for the flip before
+    /// last's (`FRAMES_IN_FLIGHT`) without the lister.
+    fn frame_mark(&mut self, flips: u64, board: &link::Board) {
+        let _ = self.ex.flush();
+        let (sem, value) = self.ex.timeline_mark();
+        if !board.has_device() {
+            board.set_device(self.ex.timeline_info().0);
+        }
+        board.note_frame(flips, sem, value);
+    }
+
+    /// Every frame drawn, at a flip: the predictions' checks, the textures' last uses in flips
+    /// (counted by time too (60 a second): under memory pressure at the load's ~1-3 flips a second
+    /// every texture looked unused between two frames, ~20 GiB given back and filled again, run
+    /// -173719), the dead objects freed, and the title's flip this one is (the numbering the
+    /// comparison and the traces' `_FROM` switches use; alone mode, no comparison: the flips carry
+    /// no tag, the executor's own count).
+    fn flip_housekeeping(&mut self, flips: u64, tag: u64) {
+        self.poll_probes();
+        self.img.views_collect(&mut self.ex);
+        self.img.census_flip(self.ex.images.sparse_unready, self.ex.stats.sparse_made);
+        self.img.now = flips;
+        self.grave_flush();
+        self.img.title_flip = if tag == 0 && alone() { flips } else { tag };
+        if !self.stats.read_recopy_ranges.is_empty()
+            && self.img.title_flip.wrapping_sub(self.stats.first_read_flip) >= READ_RECOPY_FLIPS
+        {
+            self.stats.read_recopy_ranges = Vec::new();
+        }
+    }
+
+    /// Every frame drawn, at a flip: the images not yet filled, the textures' changes, the blocks the
+    /// GPU compressed, the samplers following the settings and the dump tick.
+    fn flip_images(&mut self, flips: u64) {
+        self.img.fill_pending(&mut self.ex);
+        self.img.refresh_changed(&mut self.ex);
+        if let Err(e) = self.img.feed_blocks(&mut self.ex) {
+            crate::warn!("native exec: blocks the GPU compressed not fed: {e}");
+        }
+        self.img.samplers_follow(&mut self.ex);
+        bench_capture::settings();
+        self.img.frame_dump_tick(&mut self.ex, flips);
+    }
+
+    /// Every frame drawn, at a flip: the executor's sizes set for the reports and the memory guard.
+    fn publish_sizes(&mut self, flips: u64) {
+        EXEC_IMAGE_BYTES.store(self.ex.images.bytes, Ordering::Relaxed);
+        EXEC_SHARED_BYTES.store(self.ex.images.shared_bytes, Ordering::Relaxed);
+        EXEC_MIRROR_HELD.store(self.ex.mirror.held_bytes(), Ordering::Relaxed);
+        EXEC_MARKS_BOUND.store(self.ex.mirror.marks.as_ref().map_or(u64::MAX, |m| m.bytes), Ordering::Relaxed);
+        let (blocks, nimp, imp) = self.ex.images.census();
+        crate::gpu::vk::IMPORTED_TWICE.store(self.ex.images.imports_local, Ordering::Relaxed);
+        EXEC_IMG_CENSUS[0].store(blocks, Ordering::Relaxed);
+        EXEC_IMG_CENSUS[1].store(nimp as u64, Ordering::Relaxed);
+        EXEC_IMG_CENSUS[2].store(imp, Ordering::Relaxed);
+        EXEC_IMG_CENSUS[3].store(self.ex.images.dedicated.saturating_sub(self.ex.images.own_freed), Ordering::Relaxed);
+        let sc = self.ex.images.slab_counts;
+        let slab_used = self.ex.images.slab_used();
+        EXEC_SLAB_FREE.store(self.ex.images.slab_bytes.saturating_sub(slab_used), Ordering::Relaxed);
+        EXEC_SYS_SLABS[0].store(self.ex.images.sys_slab_bytes, Ordering::Relaxed);
+        EXEC_SYS_SLABS[1].store(self.ex.images.sys_slab_used(), Ordering::Relaxed);
+        for (i, v) in [slab_used, sc[0], sc[1], sc[2], self.ex.stats.levels_clamped, self.ex.stats.past_chain, self.ex.images.ahead_now(), self.ex.images.ahead_freed].into_iter().enumerate() {
+            EXEC_SLABS[i].store(v, Ordering::Relaxed);
+        }
+        for (i, v) in self.ex.images.slab_why.into_iter().enumerate() {
+            EXEC_SLABS[8 + i].store(v, Ordering::Relaxed);
+        }
+        for n in std::mem::take(&mut self.ex.images.slab_notes) {
+            crate::info!("native exec: {n} (flip {})", flips);
+        }
+        let pa = &self.ex.images.pages;
+        for (i, v) in [pa.bytes, pa.used, pa.waited, pa.own].into_iter().enumerate() {
+            EXEC_PAGES[i].store(v, Ordering::Relaxed);
+        }
+        EXEC_MIRROR_BYTES.store(self.ex.mirror.pages * self.ex.mirror.page, Ordering::Relaxed);
     }
 
     /// `DS_NATIVE_PRESENT=1`: the executor's picture of the display buffer at `a`, flipped now,
@@ -27420,7 +27541,7 @@ fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { list_rep: [0; 6], flushed_at: 0, pre_seen: AheadFilter::default(), alone_ends: HashMap::new(), gather_due: false, mk: 0, wb_maybe: false, maybe_held: false, gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, last_req: 0, pcopies: BTreeMap::new(), pcopy_span: None, pcopy_pruned: 0, pending_labels: BTreeMap::new(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, queues: BTreeMap::new(), labels: Default::default(), label_by: HashMap::new(), guest_too: HashSet::new(), op_n: 0, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, watch_last: None, watch_lines: 0, last_wait: HashMap::new(), pending_writes: Default::default(), pending_fx: Default::default(), stats: XStats::default(), wbc_on: false, lsnap: LStats::default(), drain_note: None, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), hold_ranges: HashMap::default(), hold_was: false, hold_tried: false, clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false, k: link::Link::new(Lister { stats: LStats::default(), breaks: 0, flips: 0, cur_queue: 0, op_n: 0, seq: 0, timed_out: false, wb_pending: Vec::new(), miss_scanned: BTreeMap::new(), batchable: Default::default(), variant_failed: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], ex, pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), member_tpl: None, grave: Vec::new(), grave_tx: None, cls_bufs: Default::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), held: Vec::new(), gath_lanes: VecDeque::new(), label_rel: Default::default(), win_copy: Default::default(), gather_want: false, gather_tag: 0, gather_by: None, gather_written: Vec::new(), m_seen: 0 }) };
+    let mut r = Run { list_rep: [0; 6], flushed_at: 0, pre_seen: AheadFilter::default(), alone_ends: HashMap::new(), gather_due: false, mk: 0, wb_maybe: false, maybe_held: false, gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, last_req: 0, pcopies: BTreeMap::new(), pcopy_span: None, pcopy_pruned: 0, pending_labels: BTreeMap::new(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, queues: BTreeMap::new(), labels: Default::default(), label_by: HashMap::new(), guest_too: HashSet::new(), op_n: 0, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, watch_last: None, watch_lines: 0, last_wait: HashMap::new(), pending_writes: Default::default(), pending_fx: Default::default(), stats: XStats::default(), wbc_on: false, lsnap: Arc::new(LStats::default()), lsnap_flip: 0, clear_seen_flip: 0, drain_note: None, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), hold_ranges: HashMap::default(), hold_was: false, hold_tried: false, clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false, k: link::Link::new(Lister { stats: LStats::default(), breaks: 0, flips: 0, cur_queue: 0, op_n: 0, seq: 0, timed_out: false, wb_pending: Vec::new(), miss_scanned: BTreeMap::new(), batchable: Default::default(), variant_failed: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], ex, pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), member_tpl: None, grave: Vec::new(), grave_tx: None, cls_bufs: Default::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), held: Vec::new(), gath_lanes: VecDeque::new(), label_rel: Default::default(), win_copy: Default::default(), gather_want: false, gather_tag: 0, gather_by: None, gather_written: Vec::new(), m_seen: 0 }) };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {
@@ -28065,6 +28186,29 @@ mod tests {
         assert_eq!(saved_gpu_ms(None, 12.5), None);
         assert_eq!(saved_gpu_ms(Some(f64::NAN), 12.5), None);
         assert_eq!(saved_gpu_ms(Some(12.0), 0.0), None);
+    }
+
+    #[test]
+    fn a_flip_leaves_the_give_back_call_to_the_lister_only_when_it_would_change_something() {
+        // Idle, undue, unpressured, no release on its way: the call is left out.
+        assert!(!trim_call_needed(false, false, 0, false));
+        // Each of the others asks for it: a due round, pressure, a release sent and not run, a scan under way.
+        assert!(trim_call_needed(true, false, 0, false));
+        assert!(trim_call_needed(false, true, 0, false));
+        assert!(trim_call_needed(false, false, 1, false));
+        assert!(trim_call_needed(false, false, 0, true));
+        // The cadence still makes a round due when it was: the skipped flips do not move it.
+        assert_eq!(mirror_schedule(399, 100, None, false, (300, 1800)), (false, false, 1800));
+        assert_eq!(mirror_schedule(400, 100, None, false, (300, 1800)), (true, false, 1800));
+    }
+
+    #[test]
+    fn the_frame_waited_for_is_the_one_before_last_and_none_at_the_start() {
+        assert_eq!(FRAMES_IN_FLIGHT, 2);
+        assert_eq!(frame_waited(1), None);
+        assert_eq!(frame_waited(2), None);
+        assert_eq!(frame_waited(3), Some(1));
+        assert_eq!(frame_waited(600), Some(598));
     }
 
     #[test]

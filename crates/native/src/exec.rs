@@ -5589,9 +5589,10 @@ impl Exec {
             self.crun = Some(CsRun { pipeline: pipe.pipeline, layout: pipe.layout, set, table, groups: 0, copies: Vec::new(), writes: Vec::new(), marker: None, hash: 0, label: label.unwrap_or(0) });
         }
         let item = (at / 4) as u32;
+        let base = self.rec_ptr();
         let r = self.crun.as_mut().unwrap();
         unsafe {
-            let t = self.rec_ptr().add(r.table as usize) as *mut u32;
+            let t = base.add(r.table as usize) as *mut u32;
             for k in 0..gx {
                 let e = t.add((rdna::translate::BATCH_ENTRY_DWORDS * (r.groups + k)) as usize);
                 e.write(item);

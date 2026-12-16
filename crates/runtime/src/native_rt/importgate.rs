@@ -13,10 +13,10 @@
 
 use parking_lot::{Condvar, Mutex, RwLock, RwLockReadGuard};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::System::Threading::{FlushProcessWriteBuffers, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_SUSPEND_RESUME};
+use windows_sys::Win32::Foundation::{HANDLE, WAIT_TIMEOUT};
+use windows_sys::Win32::System::Threading::{CreateEventW, FlushProcessWriteBuffers, GetCurrentThreadId, INFINITE, OpenThread, ResumeThread, SetEvent, SuspendThread, THREAD_SUSPEND_RESUME, WaitForSingleObject};
 
 /// `DS_NATIVE_IMPORT_GATE=0` (a test of the fault): imports made beside the title's stores.
 fn on() -> bool {
@@ -40,19 +40,41 @@ static STORES: RwLock<()> = RwLock::new(());
 /// file read or a store, pauses the watch ended, the suspending's time in ns].
 static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
-/// A thread handle to suspend by (closed never: a title's thread is opened once).
-#[derive(Clone, Copy)]
-struct H(HANDLE);
-// SAFETY: a kernel handle, usable from any thread.
-unsafe impl Send for H {}
-
-/// The threads suspended now and since when: taken by whoever resumes them, the importer or, past
-/// `PAUSE_MAX`, the watch.
-static PAUSED: Mutex<Option<(Instant, Vec<H>)>> = Mutex::new(None);
-static PAUSED_CHANGED: Condvar = Condvar::new();
+/// The threads suspended now, by handle: a slot is set once its thread is suspended, and whoever
+/// takes the handle out again resumes it, the importer or, past `PAUSE_MAX`, the watch. While any
+/// is suspended neither of them allocates, nor takes a lock of ours, parking_lot's or std's: a
+/// suspended thread may hold the heap's, or parking_lot's table's that every lock of it shares
+/// (waking the watch by its condition variable could have waited for that one for good, the
+/// review of 2026-12-16). So slots made ahead, and Windows' own events.
+static SLOTS: [AtomicIsize; 256] = [const { AtomicIsize::new(0) }; 256];
+/// A pause is on: from before the first suspension until the last thread is resumed.
+static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// A pause this long is ended by the watch: a suspended thread could hold a lock of Windows' that
 /// the driver waits for. (An import takes ~0.15 ms.)
-const PAUSE_MAX: Duration = Duration::from_millis(25);
+const PAUSE_MAX_MS: u32 = 25;
+
+/// The watch's two events: a pause begins, a pause is over (auto-reset, made once).
+struct Events {
+    begins: isize,
+    over: isize,
+}
+
+/// The watch's events, its thread begun with them: None where either could not be made (then no
+/// thread is suspended, and an import is made as before).
+fn events() -> Option<&'static Events> {
+    static E: std::sync::OnceLock<Option<Events>> = std::sync::OnceLock::new();
+    E.get_or_init(|| {
+        let make = || unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) } as isize;
+        let e = Events { begins: make(), over: make() };
+        if e.begins == 0 || e.over == 0 {
+            return None;
+        }
+        let (b, o) = (e.begins, e.over);
+        std::thread::Builder::new().name("native-import-watch".into()).spawn(move || watch(b, o)).ok()?;
+        Some(e)
+    })
+    .as_ref()
+}
 
 /// A file read into guest [base, base + len) (`mem::kernel_io`): no import of its range until it
 /// is dropped; it waits for one being made.
@@ -82,43 +104,48 @@ pub fn store() -> RwLockReadGuard<'static, ()> {
     STORES.read()
 }
 
-fn resume(v: Vec<H>) {
-    for h in v {
-        unsafe { ResumeThread(h.0) };
+/// Every thread still suspended resumed.
+fn resume_all() {
+    for s in &SLOTS {
+        let h = s.swap(0, Ordering::AcqRel);
+        if h != 0 {
+            unsafe { ResumeThread(h as HANDLE) };
+        }
     }
 }
 
-/// Ends a pause that lasts too long (`PAUSE_MAX`).
-fn watch() {
-    let mut g = PAUSED.lock();
+/// Ends a pause that lasts too long (`PAUSE_MAX_MS`), again and again until the importer says it is
+/// over: it may have been held up between two suspensions.
+fn watch(begins: isize, over: isize) {
     loop {
-        match g.as_ref().map(|(t, _)| t.elapsed()) {
-            None => PAUSED_CHANGED.wait(&mut g),
-            Some(d) if d < PAUSE_MAX => {
-                PAUSED_CHANGED.wait_for(&mut g, PAUSE_MAX - d);
-            }
-            Some(_) => {
-                if let Some((_, v)) = g.take() {
-                    resume(v);
-                    STATS[5].fetch_add(1, Ordering::Relaxed);
-                }
+        unsafe { WaitForSingleObject(begins as HANDLE, INFINITE) };
+        while ACTIVE.load(Ordering::Acquire) {
+            if unsafe { WaitForSingleObject(over as HANDLE, PAUSE_MAX_MS) } == WAIT_TIMEOUT && ACTIVE.load(Ordering::Acquire) {
+                resume_all();
+                STATS[5].fetch_add(1, Ordering::Relaxed);
             }
         }
     }
 }
 
-/// The title's threads, suspended and standing.
-fn suspend() -> Vec<H> {
-    static OPEN: Mutex<Option<HashMap<u64, H>>> = Mutex::new(None);
+/// The title's threads' handles, into `v` (each opened once and kept).
+fn title_threads(v: &mut Vec<isize>) {
+    static OPEN: Mutex<Option<HashMap<u64, isize>>> = Mutex::new(None);
     let me = unsafe { GetCurrentThreadId() };
     let threads: Vec<(u64, u32)> = crate::thread::THREADS.lock().iter().filter(|t| t.exited.try_lock().is_some_and(|e| e.is_none())).map(|t| (*t as *const _ as u64, t.host_tid.load(Ordering::Relaxed) as u32)).filter(|&(_, tid)| tid != 0 && tid != me).collect();
     let mut open = OPEN.lock();
     let open = open.get_or_insert_with(HashMap::new);
-    let mut v = Vec::with_capacity(threads.len());
-    for (k, tid) in threads {
-        let h = *open.entry(k).or_insert_with(|| H(unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, tid) }));
-        if !h.0.is_null() && unsafe { SuspendThread(h.0) } != u32::MAX {
-            v.push(h);
+    v.extend(threads.into_iter().map(|(k, tid)| *open.entry(k).or_insert_with(|| unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, tid) } as isize)).filter(|&h| h != 0).take(SLOTS.len()));
+}
+
+/// `threads` suspended and standing (their slots set); how many. Nothing in here allocates or
+/// locks (`SLOTS`).
+fn suspend(threads: &[isize]) -> u64 {
+    let mut n = 0;
+    for (h, slot) in threads.iter().zip(&SLOTS) {
+        if unsafe { SuspendThread(*h as HANDLE) } != u32::MAX {
+            slot.store(*h, Ordering::Release);
+            n += 1;
         }
     }
     // (SuspendThread returns before a running thread stands still: an interrupt to every processor
@@ -126,7 +153,7 @@ fn suspend() -> Vec<H> {
     // thread's context instead waits until it was scheduled once more, a waiting one too: ~0.1 ms
     // a thread in the game.)
     unsafe { FlushProcessWriteBuffers() };
-    v
+    n
 }
 
 /// Runs `make`, an import of guest [lo, hi), with nothing storing there. None: put off, a file
@@ -136,10 +163,7 @@ pub fn import<T>(lo: u64, hi: u64, touch: bool, make: impl FnOnce() -> T) -> Opt
     if !on() {
         return Some(make());
     }
-    static WATCH: std::sync::Once = std::sync::Once::new();
-    WATCH.call_once(|| {
-        let _ = std::thread::Builder::new().name("native-import-watch".into()).spawn(watch);
-    });
+    let Some(ev) = events() else { return Some(make()) };
     {
         let mut g = IO.lock();
         if g.ranges.iter().any(|r| r.0 < hi && lo < r.1) {
@@ -170,16 +194,18 @@ pub fn import<T>(lo: u64, hi: u64, touch: bool, make: impl FnOnce() -> T) -> Opt
         }
         std::thread::yield_now();
     };
+    let mut threads = Vec::with_capacity(SLOTS.len());
+    title_threads(&mut threads);
     let t = Instant::now();
-    let v = suspend();
+    ACTIVE.store(true, Ordering::Release);
+    unsafe { SetEvent(ev.begins as HANDLE) };
+    let n = suspend(&threads);
     STATS[6].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    STATS[3].fetch_add(v.len() as u64, Ordering::Relaxed);
-    *PAUSED.lock() = Some((t, v));
-    PAUSED_CHANGED.notify_one();
+    STATS[3].fetch_add(n, Ordering::Relaxed);
     let r = make();
-    if let Some((_, v)) = PAUSED.lock().take() {
-        resume(v);
-    }
+    resume_all();
+    ACTIVE.store(false, Ordering::Release);
+    unsafe { SetEvent(ev.over as HANDLE) };
     let ns = t.elapsed().as_nanos() as u64;
     drop(alone);
     end();

@@ -1375,9 +1375,22 @@ fn mirror_schedule(flip: u64, last: u64, pace: Option<(u64, u64)>, pressure: boo
 /// `DS_NATIVE_FLIP_DRAIN=1` (an A/B of the order side's wait): the flip op waits for the lister to
 /// drain right after sending its flip item, as it did at every flip before the lister published
 /// its counters (`Lister::at_flip`).
+/// Live (`FLIP_DRAIN` control switch) for the A/B boot.
+static FLIP_DRAIN: AtomicBool = AtomicBool::new(false);
+static FLIP_DRAIN_INIT: std::sync::Once = std::sync::Once::new();
+
 fn flip_drain() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_FLIP_DRAIN").ok().as_deref() == Some("1"))
+    FLIP_DRAIN_INIT.call_once(|| FLIP_DRAIN.store(std::env::var("DS_NATIVE_FLIP_DRAIN").ok().as_deref() == Some("1"), Ordering::Relaxed));
+    FLIP_DRAIN.load(Ordering::Relaxed)
+}
+
+pub fn flip_drain_enabled() -> bool {
+    flip_drain()
+}
+
+pub fn set_flip_drain(on: bool) {
+    let _ = flip_drain();
+    FLIP_DRAIN.store(on, Ordering::Relaxed);
 }
 
 /// Whether a flip's give-back call must be made by the lister (the order side waits for it to

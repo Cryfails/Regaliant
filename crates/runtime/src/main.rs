@@ -699,6 +699,21 @@ const CONTROL_SWITCHES: &[ControlSwitch] = &[
         set: native_rt::exec::set_read_bursts,
     },
     ControlSwitch {
+        name: "END_HOLD",
+        get: native_rt::exec::end_hold_enabled,
+        set: native_rt::exec::set_end_hold,
+    },
+    ControlSwitch {
+        name: "END_MERGE",
+        get: native_rt::exec::end_merge_enabled,
+        set: native_rt::exec::set_end_merge,
+    },
+    ControlSwitch {
+        name: "FLIP_DRAIN",
+        get: native_rt::exec::flip_drain_enabled,
+        set: native_rt::exec::set_flip_drain,
+    },
+    ControlSwitch {
         name: "RECCOPY",
         get: native::exec::reccopy_enabled,
         set: native::exec::set_reccopy,
